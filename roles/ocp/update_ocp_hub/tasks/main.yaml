@@ -73,6 +73,28 @@
     - _hub_is_minor_bump | bool
     - _hub_insights_override_check.stdout | default('') | trim == "true"
 
+# Confirmed live: removing ANY ClusterVersion override (not just this one)
+# makes the CVO treat it as "overrides changed" and kick off a full
+# reconcile/re-apply pass of ALL manifests for the CURRENTLY desired version
+# (sync_worker.go: "Work changed, transitioning from Reconciling to
+# Updating"), which shows as Progressing=True / "Working towards <current
+# version>: X of 962 done" for ~30-60s -- not an actual version change, just
+# CVO re-verifying everything. Without waiting for that to clear here, the
+# upgrade trigger a few tasks below fails with "the cluster is already
+# upgrading" (confirmed live, reconcile pass was 49% done when the trigger
+# ran 26s after the override removal).
+- name: Wait for the override-removal reconcile pass to settle
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get clusterversion version
+    --kubeconfig {{ target_kubeconfig }}
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+  register: _hub_override_removal_settled
+  until: _hub_override_removal_settled.stdout == "False"
+  retries: 30
+  delay: 10
+  changed_when: false
+  when: _hub_is_minor_bump | bool
+
 - name: Refresh Manual-mode cloud credentials for the minor version upgrade
   ansible.builtin.include_role:
     name: ocp/update_manual_cloud_credentials
@@ -197,6 +219,22 @@
   delay: "{{ update_ocp_hub_mcp_settle_delay }}"
   changed_when: false
 
+# Re-check live state rather than trusting `_hub_insights_override_removed is
+# changed` -- confirmed live: if a prior run removed the override, crashed
+# partway through the upgrade (e.g. the "already upgrading" reconcile-race
+# failure above) and was re-run, the removal task above is correctly skipped
+# this time (override already absent), which left `is changed` false and
+# silently skipped BOTH the restore and the re-scale below, leaving
+# telemetry re-enabled (insights-operator back to replicas=1) with no error.
+- name: Check if the insights-operator override is still absent before restoring
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get clusterversion version
+    --kubeconfig {{ target_kubeconfig }}
+    -o jsonpath='{.spec.overrides[?(@.name=="insights-operator")].unmanaged}'
+  register: _hub_insights_override_recheck
+  changed_when: false
+  when: _hub_is_minor_bump | bool
+
 # Restore the insights-operator override that was temporarily removed above
 # so the cluster goes back to its steady-state telemetry-disabled posture
 # (the Deployment itself is still scaled to 0 by ocp/disable_telemetry;
@@ -218,14 +256,18 @@
     echo "$UPDATED" | {{ bin_dir }}/oc apply --kubeconfig {{ target_kubeconfig }} -f -
   args:
     executable: /bin/bash
+  register: _hub_insights_override_restored
   changed_when: true
-  when: _hub_insights_override_removed is changed
+  when:
+    - _hub_is_minor_bump | bool
+    - _hub_insights_override_recheck.stdout | default('') | trim != "true"
 
 # Removing the override during the upgrade handed the Deployment back to
 # CVO management, which will have reconciled it back to its normal replica
 # count as part of the upgrade -- re-marking it unmanaged above does not
 # retroactively re-scale it, so do that explicitly, same as
-# ocp/disable_telemetry's own steady-state action.
+# ocp/disable_telemetry's own steady-state action. Gated on the same recheck
+# (not "is changed") for the same crash/resume reason as the restore above.
 - name: Re-scale the Insights Operator Deployment to zero after the upgrade
   ansible.builtin.shell: >
     {{ bin_dir }}/oc scale deployment insights-operator
@@ -235,7 +277,9 @@
   register: _hub_insights_rescale
   changed_when: "'scaled' in _hub_insights_rescale.stdout"
   failed_when: false
-  when: _hub_insights_override_removed is changed
+  when:
+    - _hub_is_minor_bump | bool
+    - _hub_insights_override_recheck.stdout | default('') | trim != "true"
 
 - name: Display hub update summary
   ansible.builtin.debug:

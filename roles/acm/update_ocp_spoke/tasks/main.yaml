@@ -65,6 +65,22 @@
     - _spoke_is_minor_bump | bool
     - _spoke_insights_override_check.stdout | default('') | trim == "true"
 
+# Same CVO-wide reconcile pass as ocp/update_ocp_hub triggers on an override
+# removal -- confirmed live on the hub (Progressing=True "Working towards
+# <current version>" for ~30-60s), wait for it to settle before anything
+# below tries to trigger an explicit upgrade.
+- name: Wait for the override-removal reconcile pass to settle on the spoke
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get clusterversion version
+    --kubeconfig {{ install_dir }}/{{ ocp_cluster.name }}/auth/kubeconfig
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+  register: _spoke_override_removal_settled
+  until: _spoke_override_removal_settled.stdout == "False"
+  retries: 30
+  delay: 10
+  changed_when: false
+  when: _spoke_is_minor_bump | bool
+
 - name: Refresh Manual-mode cloud credentials for the minor version upgrade
   ansible.builtin.include_role:
     name: ocp/update_manual_cloud_credentials
@@ -215,6 +231,20 @@
   delay: "{{ update_ocp_spoke_poll_delay }}"
   changed_when: false
 
+# Re-check live state rather than trusting `_spoke_insights_override_removed
+# is changed` -- same crash/resume gap as update_ocp_hub: if a prior run
+# removed the override and crashed before restoring, this run's removal task
+# is correctly skipped (already absent), which would silently skip both the
+# restore and re-scale below too if gated on "is changed".
+- name: Check if the insights-operator override is still absent before restoring on the spoke
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get clusterversion version
+    --kubeconfig {{ install_dir }}/{{ ocp_cluster.name }}/auth/kubeconfig
+    -o jsonpath='{.spec.overrides[?(@.name=="insights-operator")].unmanaged}'
+  register: _spoke_insights_override_recheck
+  changed_when: false
+  when: _spoke_is_minor_bump | bool
+
 # Restore the override and re-scale insights-operator back to 0, same
 # reasoning as update_ocp_hub's equivalent steps.
 - name: Restore the insights-operator override on the spoke after the minor version upgrade
@@ -234,7 +264,9 @@
   args:
     executable: /bin/bash
   changed_when: true
-  when: _spoke_insights_override_removed is changed
+  when:
+    - _spoke_is_minor_bump | bool
+    - _spoke_insights_override_recheck.stdout | default('') | trim != "true"
 
 - name: Re-scale the Insights Operator Deployment to zero on the spoke after the upgrade
   ansible.builtin.shell: >
@@ -245,7 +277,9 @@
   register: _spoke_insights_rescale
   changed_when: "'scaled' in _spoke_insights_rescale.stdout"
   failed_when: false
-  when: _spoke_insights_override_removed is changed
+  when:
+    - _spoke_is_minor_bump | bool
+    - _spoke_insights_override_recheck.stdout | default('') | trim != "true"
 
 - name: Display spoke update summary
   ansible.builtin.debug:
