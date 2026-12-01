@@ -295,11 +295,26 @@
   register: instance_check
   changed_when: false
 
+# jumphost_instance_type defaults to a burstable (t3.*) family -- confirmed
+# live this can exhaust its CPU credit balance (CPUCreditBalance -> 0.0,
+# ethtool bw_out_allowance_exceeded/pps_allowance_exceeded climbing) during a
+# sustained oc-mirror push of large (~250MB+) release blobs to Quay, stalling
+# the TLS upload long enough that HAProxy/the ELB tear down the connection
+# mid-body ("write: connection reset by peer", 21 of 108 blob PATCHes in one
+# real run) -- not a Quay, Route, or network-lockdown config issue (all
+# confirmed generous/correct). --credit-specification CpuCredits=unlimited
+# keeps the cheap baseline instance type but lets it burst past its credit
+# balance (billed only for the actual overage) instead of throttling during
+# a mirror run. Only valid for burstable (t2/t3/t3a/t4g) instance types --
+# AWS errors on run-instances ("Credit specification is not supported for
+# this instance type") if passed for anything else, so only include it when
+# jumphost_instance_type is actually burstable.
 - name: Launch jumphost EC2 instance
   ansible.builtin.command: >
     {{ bin_dir }}/aws ec2 run-instances
     --image-id {{ rhel9_ami.stdout }}
     --instance-type {{ jumphost_instance_type }}
+    {{ '--credit-specification CpuCredits=unlimited' if jumphost_instance_type is match('^t[234]a?g?\.') else '' }}
     --key-name {{ jumphost_key_pair_name }}
     --security-group-ids {{ _jumphost_sg_id }}
     --subnet-id {{ _jumphost_subnet_id }}
