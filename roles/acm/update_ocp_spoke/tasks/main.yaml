@@ -263,6 +263,7 @@
     echo "$UPDATED" | {{ bin_dir }}/oc apply --kubeconfig "$KCFG" -f -
   args:
     executable: /bin/bash
+  register: _spoke_insights_override_restored
   changed_when: true
   when:
     - _spoke_is_minor_bump | bool
@@ -280,6 +281,22 @@
   when:
     - _spoke_is_minor_bump | bool
     - _spoke_insights_override_recheck.stdout | default('') | trim != "true"
+
+# Mirror image of the settle-wait after removal earlier in this role --
+# restoring the override is ALSO an "overrides changed" event and triggers
+# the same brief CVO-wide reconcile pass on the spoke, same as confirmed live
+# on the hub.
+- name: Wait for the override-restore reconcile pass to settle on the spoke
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get clusterversion version
+    --kubeconfig {{ install_dir }}/{{ ocp_cluster.name }}/auth/kubeconfig
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+  register: _spoke_override_restore_settled
+  until: _spoke_override_restore_settled.stdout == "False"
+  retries: 30
+  delay: 10
+  changed_when: false
+  when: _spoke_insights_override_restored is changed
 
 - name: Display spoke update summary
   ansible.builtin.debug:

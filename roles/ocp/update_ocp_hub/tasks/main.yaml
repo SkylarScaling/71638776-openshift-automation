@@ -281,6 +281,24 @@
     - _hub_is_minor_bump | bool
     - _hub_insights_override_recheck.stdout | default('') | trim != "true"
 
+# Mirror image of the settle-wait after the removal earlier in this role:
+# restoring the override is ALSO an "overrides changed" event and triggers
+# the same brief CVO-wide reconcile pass -- confirmed live, this left
+# Progressing=True right when the separate postflight verify play's "assert
+# not Progressing" check ran immediately afterward. Only wait if this run
+# actually restored it (no-op, near-instant check otherwise).
+- name: Wait for the override-restore reconcile pass to settle
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get clusterversion version
+    --kubeconfig {{ target_kubeconfig }}
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+  register: _hub_override_restore_settled
+  until: _hub_override_restore_settled.stdout == "False"
+  retries: 30
+  delay: 10
+  changed_when: false
+  when: _hub_insights_override_restored is changed
+
 - name: Display hub update summary
   ansible.builtin.debug:
     msg:
