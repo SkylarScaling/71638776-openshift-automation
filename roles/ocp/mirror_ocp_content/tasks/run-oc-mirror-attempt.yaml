@@ -12,6 +12,14 @@
   register: _oc_mirror_retry_job
   when: not _oc_mirror_retry_succeeded
 
+# async_status surfaces the underlying command module's own failed_when
+# verdict (rc != 0) into its own result -- confirmed live: oc-mirror exiting
+# 4 (a partial-success code this role explicitly treats as success a few
+# tasks below, e.g. 216/218 operator images mirrored, the other 2 hitting the
+# known Quay repo-creation push-token race remirror_to_quay's convergence
+# pass handles afterward) still hard-failed THIS task before any of that
+# downstream rc-classification logic ever ran. failed_when: false defers all
+# interpretation to the explicit rc checks below.
 - name: "Wait for oc-mirror to complete (attempt {{ _oc_mirror_attempt }}, up to 2 hours)"
   ansible.builtin.async_status:
     jid: "{{ _oc_mirror_retry_job.ansible_job_id }}"
@@ -19,6 +27,7 @@
   until: oc_mirror_retry_final.finished
   retries: 240
   delay: 30
+  failed_when: false
   when:
     - not _oc_mirror_retry_succeeded
     - _oc_mirror_retry_job is defined
