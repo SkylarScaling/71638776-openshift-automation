@@ -153,6 +153,27 @@
   changed_when: true
   when: _hub_signature_files.files | default([]) | length > 0
 
+# Confirmed live on the spoke (same role family): more than one of the
+# steps between here and the override removal above (CCO annotation via
+# ocp/update_manual_cloud_credentials, admin-acks patch via
+# ocp/ack_release_signature_gate, applying the signature ConfigMap just
+# above) can independently bump the CVO into the same brief "overrides/config
+# changed" resync behavior already handled right after the override removal.
+# Rather than chasing each individual trigger point-by-point, wait for
+# Progressing=False one more time immediately before the actual trigger,
+# which is the real precondition regardless of which prior step caused it.
+- name: Wait for ClusterVersion to settle before triggering the hub upgrade
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get clusterversion version
+    --kubeconfig {{ target_kubeconfig }}
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+  register: _hub_pre_trigger_settled
+  until: _hub_pre_trigger_settled.stdout == "False"
+  retries: 30
+  delay: 10
+  changed_when: false
+  when: _hub_cv_current.stdout != (openshift_version ~ '.' ~ ocp_patch_version)
+
 # If oc-mirror did not emit a signature ConfigMap, the CVO cannot verify the
 # mirrored release image's signature from this disconnected environment.
 # --force is Red Hat's documented fallback for exactly this case; the image's
