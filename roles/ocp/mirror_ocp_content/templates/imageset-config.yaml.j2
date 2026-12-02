@@ -14,7 +14,17 @@ mirror:
           else (':v' ~ openshift_version)
         }}
       packages:
-{% for operator in disconnected.operators %}
+{# mirror_update_content overrides this with mirror_operators_list, merging in
+   each package's currently-installed live Subscription channel alongside the
+   inventory-requested one -- see that role for why: OLM resolves a namespace
+   as a single SAT problem, and ODF's own upgrade handshake (operator
+   controller re-pointing dependency Subscriptions to the new channel only
+   after its own CSV lands) requires the OLD channel to stay resolvable until
+   that handshake completes, confirmed live (dropping stable-4.20 entirely on
+   a Day 2 re-mirror deadlocked all 11 openshift-storage Subscriptions with
+   ConstraintsNotSatisfiable). defaultChannel is always channels[0] (the
+   requested/target channel) regardless of what's unioned in after it. #}
+{% for operator in (mirror_operators_list | default(disconnected.operators)) %}
         - name: {{ operator.name }}
 {% if operator.channels is defined %}
           defaultChannel: {{ operator.channels[0].name }}

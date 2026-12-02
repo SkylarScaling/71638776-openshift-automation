@@ -34,14 +34,64 @@
     path: "{{ update_mirror_workspace }}/containers"
     mode: '0700'
 
+# Confirmed live: a Day 2 re-mirror that simply replaces a package's channel
+# (e.g. stable-4.20 -> stable-4.21, dropping stable-4.20 entirely) deadlocked
+# ALL 11 openshift-storage Subscriptions with ResolutionFailed/
+# ConstraintsNotSatisfiable the moment the gitops phase pointed odf-operator
+# at the new channel. Cause: OLM resolves a namespace as one SAT problem, and
+# ODF's own operator controller only re-points its OLM-generated dependency
+# Subscriptions (cephcsi-operator, rook-ceph-operator, etc. -- all still
+# referencing the old channel by spec, the "stable-4.20" in their *names* is
+# cosmetic) to the new channel AFTER odf-operator's own CSV has already
+# upgraded -- which can't happen if the old channel isn't resolvable in the
+# meantime. Mirroring the union of "whatever channel every live Subscription
+# for this package is currently on" plus "the inventory-requested channel"
+# keeps the old channel satisfiable through that handshake; a later Day 2 run
+# (once every Subscription has moved on) naturally drops it again since
+# nothing will still be live on it.
+- name: Discover currently-installed Subscription channels per operator package
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get subscriptions.operators.coreos.com -A
+    --kubeconfig {{ target_kubeconfig }}
+    -o json
+    | jq -c '[.items[] | select(.spec.name != null and .spec.channel != null) | {(.spec.name): .spec.channel}] | add // {}'
+  args:
+    executable: /bin/bash
+  register: _update_live_sub_channels
+  changed_when: false
+
+- name: Parse live Subscription channel map
+  ansible.builtin.set_fact:
+    _update_live_channel_map: "{{ _update_live_sub_channels.stdout | from_json }}"
+
+- name: Build per-operator channel list unioning the live-installed channel with the requested one
+  ansible.builtin.set_fact:
+    _update_mirror_operators: "{{ _update_mirror_operators | default([]) + [(operator | combine({'channels': _merged_channels}))] }}"
+  loop: "{{ disconnected.operators }}"
+  loop_control:
+    loop_var: operator
+    label: "{{ operator.name }}"
+  vars:
+    _live_channel: "{{ _update_live_channel_map[operator.name] | default('') }}"
+    _requested_names: "{{ operator.channels | default([]) | map(attribute='name') | list }}"
+    _merged_channels: >-
+      {{
+        (operator.channels | default([])) +
+        ([{'name': _live_channel}] if (_live_channel != '' and _live_channel not in _requested_names) else [])
+      }}
+
 # Shares the ImageSetConfiguration template with ocp/mirror_ocp_content so the
 # set of mirrored content (release channel/version, operators, channels) is
-# defined in exactly one place and always reflects the current inventory.
+# defined in exactly one place and always reflects the current inventory —
+# mirror_operators_list overrides the operator/channel list with the
+# live-channel-unioned version computed above.
 - name: Template ImageSetConfiguration from the shared mirror_ocp_content template
   ansible.builtin.template:
     src: "{{ role_path }}/../mirror_ocp_content/templates/imageset-config.yaml.j2"
     dest: "{{ update_mirror_workspace }}/imageset-config.yaml"
     mode: '0644'
+  vars:
+    mirror_operators_list: "{{ _update_mirror_operators }}"
 
 - name: Build auth.json with Red Hat and Quay credentials
   ansible.builtin.copy:

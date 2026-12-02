@@ -171,15 +171,31 @@
 #
 # Confirmed live: disconnected.operators[].channels only drives what gets
 # mirrored into the catalog -- it never touches a live OLM Subscription.
-# odf-operator's Subscription (and every ODF sub-operator) is owned by the
-# odf-storage ArgoCD Application with selfHeal:true, and only moves channel
-# when that Application's targetRevision changes. Bumping to 4.21 mirrored
-# odf-operator.v4.21.17-rhodf into the catalog, but the Subscription stayed
-# pinned to the old (now-absent) stable-4.20 channel because this phase did
-# not exist -- ConstraintsNotSatisfiable, with no InstallPlan ever created, so
-# nothing for the operators phase below to approve. (Separately,
-# ocp/approve_install_plans could not have caught this anyway, since it only
-# checked UpgradePending/UpgradeFailed, not ResolutionFailed -- fixed too.)
+# odf-operator's Subscription (the one object the odf-storage ArgoCD
+# Application with selfHeal:true directly owns) only moves channel when that
+# Application's targetRevision changes, which is exactly what this phase does
+# and it DOES work -- confirmed live, odf-operator's spec.channel moved to
+# stable-4.21 right after this phase ran.
+#
+# That alone is not sufficient for ODF, though: its 9 OLM-generated dependency
+# Subscriptions (cephcsi-operator, rook-ceph-operator, etc. -- the
+# "stable-4.20" in their *names* is just how OLM names a generated
+# Subscription, it isn't re-derived later) plus odf-dependencies are NOT
+# ArgoCD-managed and stay pinned to whatever channel was live when they were
+# created. ODF's own operator controller re-points them to the new channel
+# itself, reading a per-version ConfigMap shipped inside each odf-operator CSV
+# -- but only AFTER odf-operator's own CSV has already upgraded, which can't
+# happen if dropping the old channel from the mirrored catalog made the whole
+# openshift-storage namespace unresolvable (OLM resolves a namespace as one
+# SAT problem) in the meantime. Confirmed live: all 11 openshift-storage
+# Subscriptions hit ResolutionFailed/ConstraintsNotSatisfiable simultaneously
+# the first time this happened. Fixed at the mirroring layer instead of here:
+# ocp/mirror_update_content now mirrors the union of each package's live
+# Subscription channel(s) and the inventory-requested one, so the old channel
+# stays resolvable through ODF's own handshake. (Separately,
+# ocp/approve_install_plans could not have caught any of this before, since it
+# only checked UpgradePending/UpgradeFailed, not ResolutionFailed -- fixed too,
+# and it's what surfaced this live in the first place.)
 #
 # To update an ArgoCD-managed component's channel for a Day 2 run: push the
 # target channel's branch for that component's gitops-install-* repo, bump
