@@ -97,6 +97,7 @@ Phases (tags), run in order by default:
 | `preflight` | hub, spokes | Health gate — refuses to proceed if any ClusterOperator is degraded or an MCP is mid-roll. |
 | `mirror` | hub | `configure_quay_mirror` (re-derive live Quay route + robot credentials — these are not persisted facts) then `mirror_update_content`. |
 | `catalog` | hub, spokes | `update_catalog_source`, then wait for CatalogSources `READY` (reuses `verify_mirror_health`). |
+| `gitops` | hub | Re-clones each `gitops-install-*` repo at its inventory `*_git_repo_revision`, re-pushes to the hub's internal Gitea, re-applies `argo/apps_install_{acm,odf,mco,quay}` (patches each ArgoCD Application's `targetRevision` in place), then waits for Argo apps to settle. Required for any ArgoCD-managed operator's Subscription channel to actually move — see Notes below. |
 | `operators` | hub, spokes | `approve_install_plans`. |
 | `ocp_hub` | hub | `update_ocp_hub`. |
 | `ocp_spokes` | spokes | `acm/update_ocp_spoke` (one cluster at a time by default — see below). |
@@ -112,10 +113,18 @@ Phases (tags), run in order by default:
      latest supported z-stream each time, same as a normal OCP upgrade path.
    - Operator update: edit `disconnected.operators[].channels` (bump
      `min_version`/`max_version`, or add a new channel) for the operator(s) being
-     updated.
+     updated. If the operator is ArgoCD-managed (ACM, ODF, MCO, Quay — see
+     `apps_install_*` in CLAUDE.md), also push the target channel's branch to
+     that component's `gitops-install-*` repo and bump its matching
+     `*_git_repo_revision` in inventory — `disconnected.operators[].channels`
+     alone only controls what's mirrored into the catalog, it does not move
+     the live Subscription (confirmed live: a channel bump that isn't also
+     backed by a `gitops` phase run leaves the old Subscription pinned to a
+     channel no longer present in the new catalog, `ResolutionFailed` with no
+     InstallPlan ever created).
 2. Run the full playbook, or scope it:
    ```bash
-   ansible-playbook disconnected-update.yaml -i inventory-disconnected.yaml --tags mirror,catalog,operators
+   ansible-playbook disconnected-update.yaml -i inventory-disconnected.yaml --tags mirror,catalog,gitops,operators
    # ... verify operators landed, then:
    ansible-playbook disconnected-update.yaml -i inventory-disconnected.yaml --tags ocp_hub
    ansible-playbook disconnected-update.yaml -i inventory-disconnected.yaml --tags ocp_spokes --limit managed-cluster-3
@@ -132,7 +141,18 @@ Phases (tags), run in order by default:
   the same inventory values is a safe no-op (same idempotency pattern as
   `mirror_ocp_content`/`remirror_to_quay`: a version+image sentinel check).
 - Operator upgrades beyond a single channel step, or cross-channel moves, follow
-  whatever the operator's own OLM channel/replaces graph allows — this playbook
-  only mirrors content and approves pending `InstallPlan`s, it does not change
-  Subscription channel itself (that's defined in the external `gitops-install-*`
-  repos per CLAUDE.md's ArgoCD-first Day 2 pattern).
+  whatever the operator's own OLM channel/replaces graph allows.
+- For ArgoCD-managed operators (ACM, ODF, MCO, Quay) the `gitops` phase now
+  does change the live Subscription channel, by patching each ArgoCD
+  Application's `targetRevision` (defined in the external `gitops-install-*`
+  repos per CLAUDE.md's ArgoCD-first Day 2 pattern) to the inventory's
+  `*_git_repo_revision`. For any other operator mirrored via
+  `disconnected.operators[]` but not ArgoCD-managed, this playbook only
+  mirrors content and approves pending `InstallPlan`s — it does not touch that
+  Subscription's channel at all, so moving it is a manual `oc patch`/GitOps
+  change outside this repo.
+- `approve_install_plans` also now hard-fails if any Subscription reports
+  `ResolutionFailed=True` (e.g. its pinned channel no longer exists in the
+  freshly mirrored catalog) — previously this state passed both of its checks
+  silently, since `status.state` never reaches `UpgradePending`/`UpgradeFailed`
+  for a Subscription that can't resolve a channel step at all.

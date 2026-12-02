@@ -8,7 +8,15 @@
 #
 # To update: bump openshift_version / ocp_patch_version and/or
 # disconnected.operators[].channels in the SAME inventory used for initial
-# deployment, then run this playbook against it.
+# deployment, then run this playbook against it. If any of those operators is
+# ArgoCD-managed (ACM, ODF, MCO, Quay), also push the target channel's branch
+# to that component's gitops-install-* repo and bump its *_git_repo_revision
+# in inventory -- disconnected.operators[].channels alone only affects what's
+# mirrored into the catalog, not the live Subscription (see the gitops phase
+# below).
+#
+# Phases (tags), in order: preflight -> mirror -> catalog -> gitops ->
+# operators -> ocp_hub -> ocp_spokes -> verify.
 # ==============================================================================
 
 - name: Preflight - Verify Hub is healthy before updating
@@ -156,6 +164,80 @@
         name: ocp/verify_mirror_health
       vars:
         target_kubeconfig: "{{ spoke_kubeconfig }}"
+
+# ==============================================================================
+# GITOPS: Sync ArgoCD-managed components (ACM, ODF, MCO, Quay) to the
+# revisions requested in inventory
+#
+# Confirmed live: disconnected.operators[].channels only drives what gets
+# mirrored into the catalog -- it never touches a live OLM Subscription.
+# odf-operator's Subscription (and every ODF sub-operator) is owned by the
+# odf-storage ArgoCD Application with selfHeal:true, and only moves channel
+# when that Application's targetRevision changes. Bumping to 4.21 mirrored
+# odf-operator.v4.21.17-rhodf into the catalog, but the Subscription stayed
+# pinned to the old (now-absent) stable-4.20 channel because this phase did
+# not exist -- ConstraintsNotSatisfiable, with no InstallPlan ever created, so
+# nothing for the operators phase below to approve. (Separately,
+# ocp/approve_install_plans could not have caught this anyway, since it only
+# checked UpgradePending/UpgradeFailed, not ResolutionFailed -- fixed too.)
+#
+# To update an ArgoCD-managed component's channel for a Day 2 run: push the
+# target channel's branch for that component's gitops-install-* repo, bump
+# the matching *_git_repo_revision in inventory, then run this phase (or the
+# whole playbook). Same clone -> push-to-Gitea -> apps_install_* pattern
+# hub-spoke-disconnected-setup.yaml's hub phase uses for initial install;
+# apps_install_* applies are a server-side patch, so re-running against an
+# existing Application just updates its targetRevision in place.
+# ==============================================================================
+- name: GitOps - Sync ArgoCD-managed components to requested revisions
+  hosts: hub_cluster
+  connection: local
+  gather_facts: false
+  tags: ['gitops']
+  vars:
+    hub_kubeconfig: "{{ install_dir }}/{{ ocp_cluster.name }}/auth/kubeconfig"
+  tasks:
+    # ocp/deploy_internal_gitserver's Gitea Deployment template renders
+    # gitea_image from mirror_registry_url -- the jumphost's own mirror
+    # registry (gitea's image lives there, separate from the in-cluster Quay
+    # mirror the rest of this playbook uses for OCP/operator content). Not
+    # otherwise set anywhere in this playbook; derive it the same way
+    # hub-spoke-disconnected-setup.yaml's hub phase does.
+    - name: Derive jumphost mirror registry URL from inventory
+      ansible.builtin.set_fact:
+        mirror_registry_url: >-
+          {{ (jumphost_private_ip
+              if (disconnected.network_lockdown.enabled | default(true))
+              else disconnected.mirror_registry.hostname)
+             ~ ':' ~ (disconnected.mirror_registry.port | default(8443)) }}
+      when: mirror_registry_url is not defined
+
+    - name: Clone GitOps repositories at their requested revisions
+      ansible.builtin.include_role:
+        name: ocp/clone_gitops_repos
+
+    - name: Push GitOps repositories to the hub's internal Gitea
+      ansible.builtin.include_role:
+        name: ocp/deploy_internal_gitserver
+      vars:
+        target_kubeconfig: "{{ hub_kubeconfig }}"
+
+    - name: Sync ArgoCD Applications to their requested revisions
+      ansible.builtin.include_role:
+        name: "{{ item }}"
+      loop:
+        - argo/apps_install_acm
+        - argo/apps_install_odf
+        - argo/apps_install_mco
+        - argo/apps_install_quay
+      vars:
+        target_kubeconfig: "{{ hub_kubeconfig }}"
+
+    - name: Wait for ArgoCD Applications to become healthy after the revision sync
+      ansible.builtin.include_role:
+        name: ocp/waitfor_argo_apps
+      vars:
+        target_kubeconfig: "{{ hub_kubeconfig }}"
 
 # ==============================================================================
 # OPERATORS: Approve pending InstallPlans so operators land on the new catalog
