@@ -7,6 +7,17 @@
 # loop because approving one InstallPlan can surface another one hop later in
 # the same channel. Runs against whatever cluster target_kubeconfig points at
 # (hub or a spoke) — nothing here is tied to a specific operator or version.
+#
+# "subscription" as a bare resource name is ambiguous on an ACM hub -- confirmed
+# live: `oc get subscription -A` resolves to apps.open-cluster-management.io's
+# Subscription (ACM), not OLM's, and silently returns "No resources found"
+# (rc=0) even when real OLM Subscriptions exist (16 found via the qualified
+# name on a live hub where the bare name returned none). This meant BOTH the
+# approval loop below and the UpgradeFailed assert never actually matched any
+# real Subscription -- the approval loop always no-op'd immediately
+# (APPROVED_ANY=0) and the assert always trivially passed. Same gotcha already
+# documented/fixed in ocp/configure_quay_mirror; always qualify with
+# subscriptions.operators.coreos.com here too.
 # ==============================================================================
 
 - name: Approve pending InstallPlans until none remain
@@ -17,16 +28,16 @@
       NS_FLAG="-n {{ approve_install_plans_namespace }}"
     fi
     approved_any=0
-    for sub in $({{ bin_dir }}/oc get subscription $NS_FLAG \
+    for sub in $({{ bin_dir }}/oc get subscriptions.operators.coreos.com $NS_FLAG \
         --kubeconfig {{ target_kubeconfig }} \
         -o jsonpath='{range .items[?(@.status.state=="UpgradePending")]}{.metadata.namespace}{"/"}{.metadata.name}{"\n"}{end}' 2>/dev/null); do
       sub_ns="${sub%%/*}"
       sub_name="${sub##*/}"
-      approval=$({{ bin_dir }}/oc get subscription "$sub_name" -n "$sub_ns" \
+      approval=$({{ bin_dir }}/oc get subscriptions.operators.coreos.com "$sub_name" -n "$sub_ns" \
         --kubeconfig {{ target_kubeconfig }} \
         -o jsonpath='{.spec.installPlanApproval}' 2>/dev/null)
       [ "$approval" != "Manual" ] && continue
-      ip_name=$({{ bin_dir }}/oc get subscription "$sub_name" -n "$sub_ns" \
+      ip_name=$({{ bin_dir }}/oc get subscriptions.operators.coreos.com "$sub_name" -n "$sub_ns" \
         --kubeconfig {{ target_kubeconfig }} \
         -o jsonpath='{.status.installplan.name}' 2>/dev/null)
       [ -z "$ip_name" ] && continue
@@ -52,7 +63,7 @@
 
 - name: Check for Subscriptions stuck in a non-resolvable state
   ansible.builtin.shell: >
-    {{ bin_dir }}/oc get subscription -A
+    {{ bin_dir }}/oc get subscriptions.operators.coreos.com -A
     --kubeconfig {{ target_kubeconfig }}
     -o jsonpath='{range .items[?(@.status.state=="UpgradeFailed")]}{.metadata.namespace}{"/"}{.metadata.name}{"\n"}{end}' 2>/dev/null
   register: _failed_subs
@@ -63,6 +74,34 @@
     that: _failed_subs.stdout | trim == ""
     fail_msg: "Subscriptions stuck in UpgradeFailed: {{ _failed_subs.stdout_lines }}"
     success_msg: "No Subscriptions in UpgradeFailed"
+
+# `status.state` only ever reaches UpgradeFailed/UpgradePending for a
+# Subscription that could resolve a channel step at all -- confirmed live:
+# odf-operator's Subscription sat at state=AtLatestKnown (i.e. neither of the
+# two states above) while status.conditions had ResolutionFailed=True/
+# ConstraintsNotSatisfiable (its pinned channel no longer existed in the newly
+# mirrored catalog), so it silently passed both checks above with no
+# InstallPlan ever created. Catch that state separately. jsonpath's filter
+# syntax can't nest a second [?(...)] inside the outer one ("unterminated
+# filter", confirmed live) so this needs jq against -o json instead.
+- name: Check for Subscriptions with a failed resolution
+  ansible.builtin.shell: >
+    {{ bin_dir }}/oc get subscriptions.operators.coreos.com -A
+    --kubeconfig {{ target_kubeconfig }}
+    -o json
+    | jq -r '.items[]
+        | select((.status.conditions // []) | any(.type=="ResolutionFailed" and .status=="True"))
+        | .metadata.namespace + "/" + .metadata.name + ": " + ((.status.conditions[] | select(.type=="ResolutionFailed")).message)'
+  args:
+    executable: /bin/bash
+  register: _resolution_failed_subs
+  changed_when: false
+
+- name: Assert no Subscriptions have a failed resolution
+  ansible.builtin.assert:
+    that: _resolution_failed_subs.stdout | trim == ""
+    fail_msg: "Subscriptions with ResolutionFailed=True (likely a channel no longer present in the mirrored catalog): {{ _resolution_failed_subs.stdout_lines }}"
+    success_msg: "No Subscriptions in ResolutionFailed"
 
 - name: Display InstallPlan approval summary
   ansible.builtin.debug:
