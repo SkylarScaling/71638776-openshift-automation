@@ -110,6 +110,16 @@
     mode: '0600'
   no_log: true
 
+# Confirmed live: keying this sentinel on openshift_version/ocp_patch_version
+# alone made a re-run skip oc-mirror entirely even though the channel-union
+# logic above had just changed imageset-config.yaml on disk (e.g. adding a
+# live-installed channel that wasn't there on the prior run) -- the OCP
+# version hadn't moved, so _update_mirror_complete was already true and the
+# newly-correct config was never actually mirrored. Same idempotency-sentinel
+# blind spot as project memory "re-run idempotency regressions": an
+# early-phase guard that doesn't know about a later change to its own inputs.
+# Hash the actual rendered config into the sentinel so it represents what was
+# mirrored, not just the version that was requested.
 - name: Read mirror version sentinel if present
   ansible.builtin.slurp:
     src: "{{ update_mirror_workspace }}/.mirror-version"
@@ -120,7 +130,7 @@
   ansible.builtin.set_fact:
     _update_mirror_complete: >-
       {{ (_update_mirror_version.content | default('') | b64decode | trim)
-         == (openshift_version ~ '.' ~ ocp_patch_version) }}
+         == (openshift_version ~ '.' ~ ocp_patch_version ~ ':' ~ (lookup('file', update_mirror_workspace ~ '/imageset-config.yaml') | hash('sha1'))) }}
 
 - name: Print log path for live monitoring
   ansible.builtin.debug:
@@ -240,7 +250,8 @@
 
 - name: Write mirror version sentinel
   ansible.builtin.copy:
-    content: "{{ openshift_version }}.{{ ocp_patch_version }}"
+    content: >-
+      {{ openshift_version }}.{{ ocp_patch_version }}:{{ lookup('file', update_mirror_workspace ~ '/imageset-config.yaml') | hash('sha1') }}
     dest: "{{ update_mirror_workspace }}/.mirror-version"
     mode: '0644'
 
