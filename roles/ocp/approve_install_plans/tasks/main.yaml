@@ -61,12 +61,26 @@
   delay: "{{ approve_install_plans_delay }}"
   changed_when: "'approved ' in _approve_pass.stdout"
 
+# Confirmed live: this and the ResolutionFailed check below can both catch a
+# namespace mid-CSV-replace rather than actually stuck -- OLM briefly reports
+# the old and new CSV both providing the same owned CRD ("constraints not
+# satisfiable ... provide OperatorConfig (csi.ceph.io/v1)") for the ~tens of
+# seconds between a replacement CSV going Installing and Succeeded, which this
+# role hit immediately after approve_install_plans' own approval loop handed
+# off to Automatic-approval Subscriptions it doesn't track completion of.
+# Poll for a few minutes before asserting so a real, persistent failure (e.g.
+# the ResolutionFailed-forever case this role was written for) still fails,
+# but a transient mid-replace snapshot doesn't.
 - name: Check for Subscriptions stuck in a non-resolvable state
   ansible.builtin.shell: >
     {{ bin_dir }}/oc get subscriptions.operators.coreos.com -A
     --kubeconfig {{ target_kubeconfig }}
     -o jsonpath='{range .items[?(@.status.state=="UpgradeFailed")]}{.metadata.namespace}{"/"}{.metadata.name}{"\n"}{end}' 2>/dev/null
   register: _failed_subs
+  until: _failed_subs.stdout | trim == ""
+  retries: "{{ approve_install_plans_settle_retries }}"
+  delay: "{{ approve_install_plans_settle_delay }}"
+  failed_when: false
   changed_when: false
 
 - name: Assert no Subscriptions are in UpgradeFailed
@@ -95,6 +109,10 @@
   args:
     executable: /bin/bash
   register: _resolution_failed_subs
+  until: _resolution_failed_subs.stdout | trim == ""
+  retries: "{{ approve_install_plans_settle_retries }}"
+  delay: "{{ approve_install_plans_settle_delay }}"
+  failed_when: false
   changed_when: false
 
 - name: Assert no Subscriptions have a failed resolution

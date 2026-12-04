@@ -3,3 +3,10 @@
 approve_install_plans_namespace: ""
 approve_install_plans_retries: 40
 approve_install_plans_delay: 30
+# Confirmed live: a CSV replace (old version Installing -> Succeeded) can take
+# tens of seconds and transiently fails resolution (both versions briefly
+# "provide" the same owned CRD) -- settle through that window before the
+# UpgradeFailed/ResolutionFailed asserts below can fire. 20x15s = 5 minutes,
+# well over the ~44s observed live.
+approve_install_plans_settle_retries: 20
+approve_install_plans_settle_delay: 15
