@@ -4,5 +4,14 @@ update_ocp_spoke_detect_retries: 12
 update_ocp_spoke_detect_delay: 15
 update_ocp_spoke_mcp_settle_retries: 120
 update_ocp_spoke_mcp_settle_delay: 30
-update_ocp_spoke_poll_retries: 240
+# Confirmed live (on the hub, same mechanism applies here): a healthy minor
+# upgrade across masters + workers updating one at a time ran 2-2.5h end to
+# end -- the old 240x30s=2h budget was too tight even for success. 360x30s=3h
+# gives headroom; the stuck-node fail-fast in the wait task below means a
+# genuine stall still exits in minutes rather than waiting out this budget.
+update_ocp_spoke_poll_retries: 360
 update_ocp_spoke_poll_delay: 30
+# How long a Node can sit NotReady before the wait above treats it as a
+# permanent stall (MCO's maxUnavailable=1 default means no other node will
+# update either) rather than normal reboot/drain churn.
+update_ocp_spoke_stuck_node_minutes: 20

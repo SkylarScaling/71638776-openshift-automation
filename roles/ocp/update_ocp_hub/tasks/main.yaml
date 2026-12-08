@@ -229,17 +229,69 @@
   failed_when: false
   when: _hub_cv_current.stdout != (openshift_version ~ '.' ~ ocp_patch_version)
 
+# Confirmed live: a plain "poll until Completed" wait ground through the full
+# 2-hour/240-retry budget and then failed with a bare "Partial=4.22.17" --
+# no indication of WHY. Root cause was a node stuck NotReady for over an hour
+# (MCD rebased it onto a broken deployment missing kubelet/crio/ovs-vsctl --
+# an MCD/rpm-ostree image-extraction defect for that specific release, not
+# something this automation caused or can fix), which the MCO's own
+# maxUnavailable=1 default means NO later node will ever update either -- a
+# permanent stall, not a slow one. Fail fast and with a useful diagnostic
+# instead of grinding out the full timeout: inside the same poll, also check
+# for any Node that's been NotReady longer than
+# update_ocp_hub_stuck_node_minutes, and any MachineConfigPool reporting
+# Degraded=True, and fail immediately with the offending node/pool name and
+# how long it's been stuck rather than a bare version string. A genuinely
+# healthy-but-slow rollout (observed live: roughly 2-2.5h end to end with 9+
+# workers updating one at a time) still gets the full, now-longer budget.
 - name: Wait for ClusterVersion update to complete (this can take 60+ minutes)
-  ansible.builtin.shell: >
-    {{ bin_dir }}/oc get clusterversion version
-    --kubeconfig {{ target_kubeconfig }}
-    -o jsonpath='{.status.history[0].state}={.status.desired.version}'
+  ansible.builtin.shell: |
+    set -o pipefail
+    CV=$({{ bin_dir }}/oc get clusterversion version --kubeconfig {{ target_kubeconfig }} \
+      -o jsonpath='{.status.history[0].state}={.status.desired.version}')
+    if [ "$CV" = "Completed={{ openshift_version }}.{{ ocp_patch_version }}" ]; then
+      echo "DONE:$CV"
+      exit 0
+    fi
+    STUCK_NODE=$({{ bin_dir }}/oc get nodes --kubeconfig {{ target_kubeconfig }} -o json | jq -r '
+      .items[]
+      | select((.status.conditions[] | select(.type=="Ready") | .status) != "True")
+      | .metadata.name + "|" + (.status.conditions[] | select(.type=="Ready") | .lastTransitionTime)
+    ' | head -1)
+    if [ -n "$STUCK_NODE" ]; then
+      NODE_NAME="${STUCK_NODE%%|*}"
+      SINCE="${STUCK_NODE##*|}"
+      SINCE_EPOCH=$(date -d "$SINCE" +%s)
+      NOW_EPOCH=$(date -u +%s)
+      ELAPSED_MIN=$(( (NOW_EPOCH - SINCE_EPOCH) / 60 ))
+      if [ "$ELAPSED_MIN" -ge {{ update_ocp_hub_stuck_node_minutes }} ]; then
+        echo "FAILED:Node $NODE_NAME has been NotReady for ${ELAPSED_MIN}m (since $SINCE) -- MCO will not proceed to any other node while this one is unavailable (maxUnavailable=1 default), so this is a permanent stall, not slow progress. Diagnose live (rpm-ostree status -v, journalctl -u rpm-ostreed on the node) before retrying: $CV"
+        exit 0
+      fi
+    fi
+    DEGRADED_MCP=$({{ bin_dir }}/oc get mcp --kubeconfig {{ target_kubeconfig }} -o json | jq -r '
+      .items[] | select(.status.conditions[]? | select(.type=="Degraded" and .status=="True")) | .metadata.name
+    ')
+    if [ -n "$DEGRADED_MCP" ]; then
+      echo "FAILED:MachineConfigPool(s) degraded: $DEGRADED_MCP -- $CV"
+      exit 0
+    fi
+    echo "WAITING:$CV"
+  args:
+    executable: /bin/bash
   register: _hub_cv_complete
-  until: _hub_cv_complete.stdout == ("Completed=" ~ openshift_version ~ "." ~ ocp_patch_version)
-  retries: 240
-  delay: 30
+  until: _hub_cv_complete.stdout is match('^(DONE|FAILED):')
+  retries: "{{ update_ocp_hub_cv_complete_retries }}"
+  delay: "{{ update_ocp_hub_cv_complete_delay }}"
   changed_when: false
   when: _hub_cv_current.stdout != (openshift_version ~ '.' ~ ocp_patch_version)
+
+- name: Fail with the specific reason if the update stalled rather than completing
+  ansible.builtin.fail:
+    msg: "{{ _hub_cv_complete.stdout }}"
+  when:
+    - _hub_cv_current.stdout != (openshift_version ~ '.' ~ ocp_patch_version)
+    - _hub_cv_complete.stdout is match('^FAILED:')
 
 - name: Wait for master MachineConfigPool to settle after the update
   ansible.builtin.shell: >
