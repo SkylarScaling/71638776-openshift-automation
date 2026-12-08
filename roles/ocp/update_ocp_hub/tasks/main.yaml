@@ -83,13 +83,30 @@
 # upgrade trigger a few tasks below fails with "the cluster is already
 # upgrading" (confirmed live, reconcile pass was 49% done when the trigger
 # ran 26s after the override removal).
+#
+# Confirmed live (same bug on the spoke's equivalent wait): the override edit
+# CANCELS whatever manifest the CVO was mid-apply on ("client rate limiter
+# Wait returned an error: context canceled"), which the CVO reports as
+# Failing=True with a real-looking "Could not update deployment/namespace ..."
+# message -- but it also immediately reports Progressing=False for that same
+# cancelled pass, before starting the new one. A Progressing-only check can
+# therefore pass on its very first poll while Failing is still True from the
+# cancelled pass, which then makes the upgrade trigger below refuse with
+# "the cluster is experiencing an error reconciling". Pause briefly first so
+# the initial poll doesn't read pre-edit status, and require Failing=False
+# too, not just Progressing=False.
+- name: Pause briefly for the CVO to react to the override removal before polling
+  ansible.builtin.pause:
+    seconds: 20
+  when: _hub_is_minor_bump | bool
+
 - name: Wait for the override-removal reconcile pass to settle
   ansible.builtin.shell: >
     {{ bin_dir }}/oc get clusterversion version
     --kubeconfig {{ target_kubeconfig }}
-    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}={.status.conditions[?(@.type=="Failing")].status}'
   register: _hub_override_removal_settled
-  until: _hub_override_removal_settled.stdout == "False"
+  until: _hub_override_removal_settled.stdout == "False=False"
   retries: 30
   delay: 10
   changed_when: false
@@ -162,13 +179,19 @@
 # Rather than chasing each individual trigger point-by-point, wait for
 # Progressing=False one more time immediately before the actual trigger,
 # which is the real precondition regardless of which prior step caused it.
+# Also require Failing=False, not just Progressing=False -- confirmed live:
+# the same edit that triggers this resync cancels whatever manifest the CVO
+# was mid-apply on, which briefly reports Progressing=False (the cancelled
+# pass ending) together with Failing=True (its "could not update ..." error)
+# before the new pass even starts, which is enough to make `oc adm upgrade`
+# refuse with "the cluster is experiencing an error reconciling".
 - name: Wait for ClusterVersion to settle before triggering the hub upgrade
   ansible.builtin.shell: >
     {{ bin_dir }}/oc get clusterversion version
     --kubeconfig {{ target_kubeconfig }}
-    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}={.status.conditions[?(@.type=="Failing")].status}'
   register: _hub_pre_trigger_settled
-  until: _hub_pre_trigger_settled.stdout == "False"
+  until: _hub_pre_trigger_settled.stdout == "False=False"
   retries: 30
   delay: 10
   changed_when: false
@@ -307,14 +330,21 @@
 # the same brief CVO-wide reconcile pass -- confirmed live, this left
 # Progressing=True right when the separate postflight verify play's "assert
 # not Progressing" check ran immediately afterward. Only wait if this run
-# actually restored it (no-op, near-instant check otherwise).
+# actually restored it (no-op, near-instant check otherwise). Same
+# Progressing+Failing pair and pre-poll pause as the removal-settle wait
+# above, for the same cancelled-pass-reports-stale-Failing reason.
+- name: Pause briefly for the CVO to react to the override restore before polling
+  ansible.builtin.pause:
+    seconds: 20
+  when: _hub_insights_override_restored is changed
+
 - name: Wait for the override-restore reconcile pass to settle
   ansible.builtin.shell: >
     {{ bin_dir }}/oc get clusterversion version
     --kubeconfig {{ target_kubeconfig }}
-    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}={.status.conditions[?(@.type=="Failing")].status}'
   register: _hub_override_restore_settled
-  until: _hub_override_restore_settled.stdout == "False"
+  until: _hub_override_restore_settled.stdout == "False=False"
   retries: 30
   delay: 10
   changed_when: false

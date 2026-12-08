@@ -69,13 +69,29 @@
 # removal -- confirmed live on the hub (Progressing=True "Working towards
 # <current version>" for ~30-60s), wait for it to settle before anything
 # below tries to trigger an explicit upgrade.
+#
+# Confirmed live on this spoke: the override edit CANCELS whatever manifest
+# the CVO was mid-apply on ("client rate limiter Wait returned an error:
+# context canceled"), which the CVO reports as Failing=True with a
+# real-looking "Could not update deployment/namespace ..." message -- but it
+# also immediately reports Progressing=False for that same cancelled pass,
+# before starting the new one. A Progressing-only check passed on its very
+# first poll here while Failing was still True from the cancelled pass,
+# which then made the upgrade trigger below refuse with "the cluster is
+# experiencing an error reconciling". Pause briefly first so the initial poll
+# doesn't read pre-edit status, and require Failing=False too.
+- name: Pause briefly for the CVO to react to the override removal before polling
+  ansible.builtin.pause:
+    seconds: 20
+  when: _spoke_is_minor_bump | bool
+
 - name: Wait for the override-removal reconcile pass to settle on the spoke
   ansible.builtin.shell: >
     {{ bin_dir }}/oc get clusterversion version
     --kubeconfig {{ install_dir }}/{{ ocp_cluster.name }}/auth/kubeconfig
-    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}={.status.conditions[?(@.type=="Failing")].status}'
   register: _spoke_override_removal_settled
-  until: _spoke_override_removal_settled.stdout == "False"
+  until: _spoke_override_removal_settled.stdout == "False=False"
   retries: 30
   delay: 10
   changed_when: false
@@ -160,13 +176,21 @@
 # than chasing each individual trigger point-by-point, wait for
 # Progressing=False one more time immediately before the actual trigger,
 # which is the real precondition regardless of which prior step caused it.
+# Also require Failing=False, not just Progressing=False -- confirmed live
+# (the actual root cause, not just a theoretical one): the override removal
+# above cancels whatever manifest the CVO was mid-apply on, which briefly
+# reports Progressing=False (the cancelled pass ending) together with
+# Failing=True (its "could not update ..." error) before the new pass even
+# starts. The Progressing-only check here passed on its first poll (0.47s)
+# while Failing was still True, and the trigger below then refused with
+# "the cluster is experiencing an error reconciling".
 - name: Wait for ClusterVersion to settle before triggering the spoke upgrade
   ansible.builtin.shell: >
     {{ bin_dir }}/oc get clusterversion version
     --kubeconfig {{ install_dir }}/{{ ocp_cluster.name }}/auth/kubeconfig
-    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}={.status.conditions[?(@.type=="Failing")].status}'
   register: _spoke_pre_trigger_settled
-  until: _spoke_pre_trigger_settled.stdout == "False"
+  until: _spoke_pre_trigger_settled.stdout == "False=False"
   retries: 30
   delay: 10
   changed_when: false
@@ -307,14 +331,21 @@
 # Mirror image of the settle-wait after removal earlier in this role --
 # restoring the override is ALSO an "overrides changed" event and triggers
 # the same brief CVO-wide reconcile pass on the spoke, same as confirmed live
-# on the hub.
+# on the hub. Same Progressing+Failing pair and pre-poll pause as the
+# removal-settle wait above, for the same cancelled-pass-reports-stale-
+# Failing reason.
+- name: Pause briefly for the CVO to react to the override restore before polling
+  ansible.builtin.pause:
+    seconds: 20
+  when: _spoke_insights_override_restored is changed
+
 - name: Wait for the override-restore reconcile pass to settle on the spoke
   ansible.builtin.shell: >
     {{ bin_dir }}/oc get clusterversion version
     --kubeconfig {{ install_dir }}/{{ ocp_cluster.name }}/auth/kubeconfig
-    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}'
+    -o jsonpath='{.status.conditions[?(@.type=="Progressing")].status}={.status.conditions[?(@.type=="Failing")].status}'
   register: _spoke_override_restore_settled
-  until: _spoke_override_restore_settled.stdout == "False"
+  until: _spoke_override_restore_settled.stdout == "False=False"
   retries: 30
   delay: 10
   changed_when: false
